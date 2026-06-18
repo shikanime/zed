@@ -3,7 +3,8 @@ use serde::Deserialize;
 use util::ResultExt as _;
 
 use crate::{
-    DebugScenario, DebugTaskFile, EnvVariableReplacer, TcpArgumentsTemplate, VariableName,
+    DebugCompound, DebugScenario, DebugTaskFile, EnvVariableReplacer, TcpArgumentsTemplate,
+    VariableName,
 };
 
 // TODO support preLaunchTask linkage with other tasks
@@ -48,10 +49,19 @@ impl VsCodeDebugTaskDefinition {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+struct VsCodeDebugCompound {
+    name: String,
+    configurations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct VsCodeDebugTaskFile {
     #[serde(default)]
     version: Option<String>,
     configurations: Vec<VsCodeDebugTaskDefinition>,
+    #[serde(default)]
+    compounds: Vec<VsCodeDebugCompound>,
 }
 
 impl TryFrom<VsCodeDebugTaskFile> for DebugTaskFile {
@@ -73,12 +83,27 @@ impl TryFrom<VsCodeDebugTaskFile> for DebugTaskFile {
             "pickMyProcess".to_owned(),
             VariableName::PickProcessId.to_string(),
         )]);
-        let templates = file
+        let scenarios = file
             .configurations
             .into_iter()
             .filter_map(|config| config.try_to_zed(&replacer).log_err())
             .collect::<Vec<_>>();
-        Ok(DebugTaskFile(templates))
+        let compounds = file
+            .compounds
+            .into_iter()
+            .map(|compound| DebugCompound {
+                name: compound.name.into(),
+                configurations: compound
+                    .configurations
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            })
+            .collect();
+        Ok(DebugTaskFile {
+            scenarios,
+            compounds,
+        })
     }
 }
 
@@ -132,32 +157,72 @@ mod tests {
         let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
         pretty_assertions::assert_eq!(
             zed,
-            DebugTaskFile(vec![DebugScenario {
-                label: "Debug my JS app".into(),
-                adapter: "JavaScript".into(),
-                config: json!({
-                    "request": "launch",
-                    "program": "${ZED_WORKTREE_ROOT}/xyz.js",
-                    "showDevDebugOutput": false,
-                    "stopOnEntry": true,
-                    "args": [
-                        "--foo",
-                        "${ZED_WORKTREE_ROOT}/thing",
-                    ],
-                    "cwd": "${ZED_WORKTREE_ROOT}/${FOO}/sub",
-                    "env": {
-                        "X": "Y",
-                    },
-                    "type": "node",
-                    "port": 17,
-                }),
-                tcp_connection: None,
-                build: None
-            }])
+            DebugTaskFile {
+                scenarios: vec![DebugScenario {
+                    label: "Debug my JS app".into(),
+                    adapter: "JavaScript".into(),
+                    config: json!({
+                        "request": "launch",
+                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
+                        "showDevDebugOutput": false,
+                        "stopOnEntry": true,
+                        "args": [
+                            "--foo",
+                            "${ZED_WORKTREE_ROOT}/thing",
+                        ],
+                        "cwd": "${ZED_WORKTREE_ROOT}/${FOO}/sub",
+                        "env": {
+                            "X": "Y",
+                        },
+                        "type": "node",
+                        "port": 17,
+                    }),
+                    tcp_connection: None,
+                    build: None
+                }],
+                compounds: vec![],
+            }
         );
     }
 
     #[test]
+    fn test_parsing_vscode_launch_json_compounds() {
+        let raw = r#"
+            {
+                "version": "0.2.0",
+                "configurations": [
+                    {
+                        "name": "Debug Server",
+                        "request": "launch",
+                        "type": "node",
+                        "program": "${workspaceFolder}/server.js"
+                    },
+                    {
+                        "name": "Debug Client",
+                        "request": "launch",
+                        "type": "node",
+                        "program": "${workspaceFolder}/client.js"
+                    }
+                ],
+                "compounds": [
+                    {
+                        "name": "Debug All",
+                        "configurations": ["Debug Server", "Debug Client"]
+                    }
+                ]
+            }
+        "#;
+        let parsed: VsCodeDebugTaskFile =
+            serde_json_lenient::from_str(raw).expect("deserializing launch.json");
+        let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
+        assert_eq!(zed.compounds.len(), 1);
+        assert_eq!(zed.compounds[0].name, "Debug All");
+        assert_eq!(
+            zed.compounds[0].configurations,
+            vec!["Debug Server".to_string(), "Debug Client".to_string()]
+        );
+        assert_eq!(zed.scenarios.len(), 2);
+    }
     fn test_command_pickmyprocess_replacement() {
         let raw = r#"
             {
@@ -179,16 +244,19 @@ mod tests {
         let expected_placeholder = format!("${{{}}}", VariableName::PickProcessId);
         pretty_assertions::assert_eq!(
             zed,
-            DebugTaskFile(vec![DebugScenario {
-                label: "Attach to Process".into(),
-                adapter: "CodeLLDB".into(),
-                config: json!({
-                    "request": "attach",
-                    "processId": expected_placeholder,
-                }),
-                tcp_connection: None,
-                build: None
-            }])
+            DebugTaskFile {
+                scenarios: vec![DebugScenario {
+                    label: "Attach to Process".into(),
+                    adapter: "CodeLLDB".into(),
+                    config: json!({
+                        "request": "attach",
+                        "processId": expected_placeholder,
+                    }),
+                    tcp_connection: None,
+                    build: None
+                }],
+                compounds: vec![],
+            }
         );
     }
 }

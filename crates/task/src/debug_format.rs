@@ -281,10 +281,67 @@ pub struct DebugScenario {
     pub tcp_connection: Option<TcpArgumentsTemplate>,
 }
 
-/// A group of Debug Tasks defined in a JSON file.
+/// A compound debug configuration that references multiple named configurations to launch together.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct DebugTaskFile(pub Vec<DebugScenario>);
+pub struct DebugCompound {
+    /// Display name of the compound configuration.
+    pub name: SharedString,
+    /// Names of the configurations to launch, matching the `label` field of individual [`DebugScenario`] entries.
+    pub configurations: Vec<SharedString>,
+}
+
+/// A group of Debug Tasks defined in a JSON file.
+///
+/// Supports two JSON formats:
+/// - Plain array of scenarios (`.zed/debug.json`): `[{scenario}, ...]`
+/// - Object with `scenarios` and optional `compounds` (internal representation after VS Code conversion)
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+pub struct DebugTaskFile {
+    pub scenarios: Vec<DebugScenario>,
+    #[serde(default)]
+    pub compounds: Vec<DebugCompound>,
+}
+
+impl Serialize for DebugTaskFile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("scenarios", &self.scenarios)?;
+        map.serialize_entry("compounds", &self.compounds)?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for DebugTaskFile {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct DebugTaskFileObject {
+            #[serde(default)]
+            scenarios: Vec<DebugScenario>,
+            #[serde(default)]
+            compounds: Vec<DebugCompound>,
+        }
+
+        // Try deserializing as an object first, then fall back to array
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Ok(obj) = serde_json::from_value::<DebugTaskFileObject>(value.clone()) {
+            Ok(DebugTaskFile {
+                scenarios: obj.scenarios,
+                compounds: obj.compounds,
+            })
+        } else if let Ok(scenarios) = serde_json::from_value::<Vec<DebugScenario>>(value) {
+            Ok(DebugTaskFile {
+                scenarios,
+                compounds: Vec::new(),
+            })
+        } else {
+            Err(serde::de::Error::custom(
+                "expected an array of debug scenarios or an object with 'scenarios' and optional 'compounds'",
+            ))
+        }
+    }
+}
 
 impl DebugTaskFile {
     pub fn generate_json_schema(schemas: &AdapterSchemas) -> serde_json::Value {

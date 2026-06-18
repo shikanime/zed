@@ -21,7 +21,7 @@ use gpui::{
 use itertools::Itertools as _;
 use picker::{Picker, PickerDelegate, highlighted_match_with_paths::HighlightedMatch};
 use project::{DebugScenarioContext, Project, TaskContexts, TaskSourceKind, task_store::TaskStore};
-use task::{DebugScenario, RevealTarget, SharedTaskContext, VariableName, ZedDebugConfig};
+use task::{DebugCompound, DebugScenario, RevealTarget, SharedTaskContext, VariableName, ZedDebugConfig};
 use ui::{
     ContextMenu, DropdownMenu, IconWithIndicator, Indicator, KeyBinding, ListItem, ListItemSpacing,
     Switch, SwitchLabelPosition, ToggleButtonGroup, ToggleButtonSimple, ToggleState, Tooltip,
@@ -1006,14 +1006,47 @@ pub(super) struct TaskMode {
     pub(super) task_modal: Entity<TasksModal>,
 }
 
+/// A candidate entry in the debug picker — either a single debug scenario or a compound.
+#[derive(Clone)]
+enum DebugCandidate {
+    Single {
+        source: Option<TaskSourceKind>,
+        language_name: Option<LanguageName>,
+        scenario: DebugScenario,
+        context: Option<DebugScenarioContext>,
+    },
+    Compound {
+        source: Option<TaskSourceKind>,
+        compound: DebugCompound,
+    },
+}
+
+impl DebugCandidate {
+    fn label(&self) -> &str {
+        match self {
+            DebugCandidate::Single { scenario, .. } => scenario.label.as_ref(),
+            DebugCandidate::Compound { compound, .. } => compound.name.as_ref(),
+        }
+    }
+
+    fn source(&self) -> Option<&TaskSourceKind> {
+        match self {
+            DebugCandidate::Single { source, .. } => source.as_ref(),
+            DebugCandidate::Compound { source, .. } => source.as_ref(),
+        }
+    }
+
+    fn language_name(&self) -> Option<&LanguageName> {
+        match self {
+            DebugCandidate::Single { language_name, .. } => language_name.as_ref(),
+            DebugCandidate::Compound { .. } => None,
+        }
+    }
+}
+
 pub(super) struct DebugDelegate {
     task_store: Entity<TaskStore>,
-    candidates: Vec<(
-        Option<TaskSourceKind>,
-        Option<LanguageName>,
-        DebugScenario,
-        Option<DebugScenarioContext>,
-    )>,
+    candidates: Vec<DebugCandidate>,
     selected_index: usize,
     matches: Vec<StringMatch>,
     prompt: String,
@@ -1148,10 +1181,10 @@ impl DebugDelegate {
         let valid_adapters: HashSet<_> = cx.global::<DapRegistry>().enumerate_adapters();
 
         cx.spawn(async move |this, cx| {
-            let (recent, scenarios) = if let Some(task) = task {
+            let (recent, scenarios, compounds) = if let Some(task) = task {
                 task.await
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             };
 
             this.update(cx, |this, cx| {
@@ -1169,12 +1202,17 @@ impl DebugDelegate {
                     _ => false,
                 });
 
-                this.delegate.candidates = recent
+                let mut candidates: Vec<DebugCandidate> = recent
                     .into_iter()
                     .map(|(scenario, context)| {
                         let (language_name, scenario) =
                             Self::get_scenario_language(&languages, dap_registry, scenario);
-                        (None, language_name, scenario, Some(context))
+                        DebugCandidate::Single {
+                            source: None,
+                            language_name,
+                            scenario,
+                            context: Some(context),
+                        }
                     })
                     .chain(
                         scenarios
@@ -1190,14 +1228,31 @@ impl DebugDelegate {
                                 }
                                 _ => true,
                             })
-                            .filter(|(_, scenario)| valid_adapters.contains(&scenario.adapter))
+                            .filter(|(_, scenario)| {
+                                valid_adapters.contains(&scenario.adapter)
+                            })
                             .map(|(kind, scenario)| {
                                 let (language_name, scenario) =
                                     Self::get_scenario_language(&languages, dap_registry, scenario);
-                                (Some(kind), language_name, scenario, None)
+                                DebugCandidate::Single {
+                                    source: Some(kind),
+                                    language_name,
+                                    scenario,
+                                    context: None,
+                                }
                             }),
                     )
                     .collect();
+
+                // Append compound candidates
+                for (kind, compound) in compounds {
+                    candidates.push(DebugCandidate::Compound {
+                        source: Some(kind),
+                        compound,
+                    });
+                }
+
+                this.delegate.candidates = candidates;
             })
             .ok();
         })
@@ -1240,8 +1295,8 @@ impl PickerDelegate for DebugDelegate {
             let candidates: Vec<_> = candidates
                 .into_iter()
                 .enumerate()
-                .map(|(index, (_, _, candidate, _))| {
-                    StringMatchCandidate::new(index, candidate.label.as_ref())
+                .map(|(index, candidate)| {
+                    StringMatchCandidate::new(index, candidate.label().to_owned())
                 })
                 .collect();
 
@@ -1407,15 +1462,39 @@ impl PickerDelegate for DebugDelegate {
         window: &mut Window,
         cx: &mut Context<picker::Picker<Self>>,
     ) {
-        let debug_scenario = self
+        let debug_candidate = self
             .matches
             .get(self.selected_index())
             .and_then(|match_candidate| self.candidates.get(match_candidate.candidate_id).cloned());
 
-        let Some((kind, _, debug_scenario, context)) = debug_scenario else {
+        let Some(candidate) = debug_candidate else {
             return;
         };
 
+        match candidate {
+            DebugCandidate::Single {
+                source: kind,
+                scenario: debug_scenario,
+                context,
+                ..
+            } => {
+                self.confirm_single(secondary, kind, debug_scenario, context, window, cx);
+            }
+            DebugCandidate::Compound { compound, .. } => {
+                self.confirm_compound(compound, window, cx);
+            }
+        }
+    }
+
+    fn confirm_single(
+        &mut self,
+        secondary: bool,
+        kind: Option<TaskSourceKind>,
+        debug_scenario: DebugScenario,
+        context: Option<DebugScenarioContext>,
+        window: &mut Window,
+        cx: &mut Context<picker::Picker<Self>>,
+    ) {
         let context = context.unwrap_or_else(|| {
             self.task_contexts
                 .as_ref()
@@ -1462,6 +1541,68 @@ impl PickerDelegate for DebugDelegate {
                 })
                 .ok();
         }
+
+        cx.emit(DismissEvent);
+    }
+
+    fn confirm_compound(
+        &mut self,
+        compound: DebugCompound,
+        window: &mut Window,
+        cx: &mut Context<picker::Picker<Self>>,
+    ) {
+        // Find all referenced scenarios by label and start sessions for each
+        let task_context = self
+            .task_contexts
+            .as_ref()
+            .and_then(|task_contexts| {
+                Some(DebugScenarioContext {
+                    task_context: task_contexts.active_context().cloned()?.into(),
+                    active_buffer: None,
+                    worktree_id: task_contexts.worktree(),
+                })
+            })
+            .unwrap_or_default();
+        let DebugScenarioContext {
+            task_context,
+            worktree_id,
+            ..
+        } = task_context;
+
+        // Collect all scenarios that match the compound's configuration names
+        let referenced_scenarios: Vec<DebugScenario> = compound
+            .configurations
+            .iter()
+            .filter_map(|config_name| {
+                self.candidates.iter().find_map(|candidate| {
+                    if let DebugCandidate::Single { scenario, .. } = candidate {
+                        if scenario.label.as_ref() == config_name.as_ref() {
+                            return Some(scenario.clone());
+                        }
+                    }
+                    None
+                })
+            })
+            .collect();
+
+        if referenced_scenarios.is_empty() {
+            return;
+        }
+
+        self.debug_panel
+            .update(cx, |panel, cx| {
+                for scenario in referenced_scenarios {
+                    panel.start_session(
+                        scenario,
+                        task_context.clone(),
+                        None,
+                        worktree_id,
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .ok();
 
         cx.emit(DismissEvent);
     }
@@ -1536,7 +1677,7 @@ impl PickerDelegate for DebugDelegate {
         cx: &mut Context<picker::Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let hit = &self.matches.get(ix)?;
-        let (task_kind, language_name, _scenario, context) = &self.candidates[hit.candidate_id];
+        let candidate = &self.candidates[hit.candidate_id];
 
         let highlighted_location = HighlightedMatch {
             text: hit.string.clone(),
@@ -1544,9 +1685,23 @@ impl PickerDelegate for DebugDelegate {
             color: Color::Default,
         };
 
-        let subtitle = self.get_task_subtitle(task_kind, context, cx);
+        let (subtitle, task_kind, language_name) = match candidate {
+            DebugCandidate::Single {
+                source,
+                language_name,
+                context,
+                ..
+            } => (
+                self.get_task_subtitle(source, context, cx),
+                source.as_ref(),
+                language_name.as_ref(),
+            ),
+            DebugCandidate::Compound { source, .. } => {
+                (None, source.as_ref(), None)
+            }
+        };
 
-        let language_icon = language_name.as_ref().and_then(|lang| {
+        let language_icon = language_name.and_then(|lang| {
             file_icons::FileIcons::get(cx)
                 .get_icon_for_type(&lang.0.to_lowercase(), cx)
                 .map(Icon::from_path)

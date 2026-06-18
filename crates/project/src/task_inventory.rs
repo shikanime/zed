@@ -21,8 +21,8 @@ use lsp::{LanguageServerId, LanguageServerName};
 use paths::{debug_task_file_name, task_file_name};
 use settings::{InvalidSettingsError, parse_json_with_comments};
 use task::{
-    DebugScenario, ResolvedTask, SharedTaskContext, TaskContext, TaskHook, TaskId, TaskTemplate,
-    TaskTemplates, TaskVariables, VariableName,
+    DebugCompound, DebugScenario, ResolvedTask, SharedTaskContext, TaskContext, TaskHook, TaskId,
+    TaskTemplate, TaskTemplates, TaskVariables, VariableName,
 };
 use text::{BufferId, Point, ToPoint};
 use util::{NumericPrefixWithSuffix, ResultExt as _, post_inc, rel_path::RelPath};
@@ -45,6 +45,7 @@ pub struct Inventory {
     last_scheduled_scenarios: VecDeque<(DebugScenario, DebugScenarioContext)>,
     templates_from_settings: InventoryFor<TaskTemplate>,
     scenarios_from_settings: InventoryFor<DebugScenario>,
+    compounds_from_settings: InventoryFor<DebugCompound>,
 }
 
 impl std::fmt::Debug for Inventory {
@@ -54,6 +55,7 @@ impl std::fmt::Debug for Inventory {
             .field("last_scheduled_scenarios", &self.last_scheduled_scenarios)
             .field("templates_from_settings", &self.templates_from_settings)
             .field("scenarios_from_settings", &self.scenarios_from_settings)
+            .field("compounds_from_settings", &self.compounds_from_settings)
             .finish()
     }
 }
@@ -73,6 +75,12 @@ impl InventoryContents for DebugScenario {
     const GLOBAL_SOURCE_FILE: &'static str = "debug.json";
 
     const LABEL: &'static str = "debug scenarios";
+}
+
+impl InventoryContents for DebugCompound {
+    const GLOBAL_SOURCE_FILE: &'static str = "debug.json";
+
+    const LABEL: &'static str = "debug compounds";
 }
 
 #[derive(Debug)]
@@ -302,6 +310,7 @@ impl Inventory {
             last_scheduled_scenarios: VecDeque::default(),
             templates_from_settings: InventoryFor::default(),
             scenarios_from_settings: InventoryFor::default(),
+            compounds_from_settings: InventoryFor::default(),
         })
     }
 
@@ -341,8 +350,10 @@ impl Inventory {
     ) -> Task<(
         Vec<(DebugScenario, DebugScenarioContext)>,
         Vec<(TaskSourceKind, DebugScenario)>,
+        Vec<(TaskSourceKind, DebugCompound)>,
     )> {
         let mut scenarios = Vec::new();
+        let mut compounds = Vec::new();
 
         if let Some(worktree_id) = task_contexts
             .active_worktree_context
@@ -352,8 +363,10 @@ impl Inventory {
             .next()
         {
             scenarios.extend(self.worktree_scenarios_from_settings(worktree_id));
+            compounds.extend(self.worktree_compound_scenarios_from_settings(worktree_id));
         }
         scenarios.extend(self.global_debug_scenarios_from_settings());
+        compounds.extend(self.global_compound_scenarios_from_settings());
 
         let last_scheduled_scenarios = self.last_scheduled_scenarios.iter().cloned().collect();
 
@@ -393,7 +406,7 @@ impl Inventory {
                     }
                 }
             }
-            (last_scheduled_scenarios, scenarios)
+            (last_scheduled_scenarios, scenarios, compounds)
         })
     }
 
@@ -748,6 +761,19 @@ impl Inventory {
         self.scenarios_from_settings.worktree_scenarios(worktree)
     }
 
+    fn global_compound_scenarios_from_settings(
+        &self,
+    ) -> impl '_ + Iterator<Item = (TaskSourceKind, DebugCompound)> {
+        self.compounds_from_settings.global_scenarios()
+    }
+
+    fn worktree_compound_scenarios_from_settings(
+        &self,
+        worktree: WorktreeId,
+    ) -> impl '_ + Iterator<Item = (TaskSourceKind, DebugCompound)> {
+        self.compounds_from_settings.worktree_scenarios(worktree)
+    }
+
     fn worktree_templates_from_settings(
         &self,
         worktree: WorktreeId,
@@ -877,11 +903,23 @@ impl Inventory {
         location: TaskSettingsLocation<'_>,
         raw_tasks_json: Option<&str>,
     ) -> Result<(), InvalidSettingsError> {
-        let raw_tasks = match parse_json_with_comments::<Vec<serde_json::Value>>(
-            raw_tasks_json.unwrap_or("[]"),
-        ) {
-            Ok(tasks) => tasks,
-            Err(e) => {
+        let raw_content = raw_tasks_json.unwrap_or("[]");
+
+        // Try parsing as the new object format first, then fall back to array format
+        let (new_scenarios, new_compounds) =
+            if let Ok_task_file) = parse_json_with_comments::<DebugTaskFile>(raw_content) {
+                (task_file.scenarios, task_file.compounds)
+            } else if let Ok(raw_tasks) =
+                parse_json_with_comments::<Vec<serde_json::Value>>(raw_content)
+            {
+                let scenarios = raw_tasks
+                    .into_iter()
+                    .filter_map(|raw_template| {
+                        serde_json::from_value::<DebugScenario>(raw_template).log_err()
+                    })
+                    .collect::<Vec<_>>();
+                (scenarios, Vec::new())
+            } else {
                 return Err(InvalidSettingsError::Debug {
                     path: match location {
                         TaskSettingsLocation::Global(path) => path.to_owned(),
@@ -890,20 +928,13 @@ impl Inventory {
                             .as_std_path()
                             .join(debug_task_file_name()),
                     },
-                    message: format!("Failed to parse tasks file content as a JSON array: {e}"),
+                    message: "Failed to parse debug tasks file content as a JSON array or object"
+                        .to_owned(),
                 });
-            }
-        };
-
-        let new_templates = raw_tasks
-            .into_iter()
-            .filter_map(|raw_template| {
-                serde_json::from_value::<DebugScenario>(raw_template).log_err()
-            })
-            .collect::<Vec<_>>();
+            };
 
         let parsed_scenarios = &mut self.scenarios_from_settings;
-        let mut new_definitions: HashMap<_, _> = new_templates
+        let mut new_definitions: HashMap<_, _> = new_scenarios
             .iter()
             .map(|template| (template.label.clone(), template.clone()))
             .collect();
@@ -918,7 +949,7 @@ impl Inventory {
                 parsed_scenarios
                     .global
                     .entry(path.to_owned())
-                    .insert_entry(new_templates);
+                    .insert_entry(new_scenarios);
             }
             TaskSettingsLocation::Worktree(location) => {
                 previously_existing_scenarios = parsed_scenarios
@@ -926,7 +957,7 @@ impl Inventory {
                     .map(|(_, scenario)| scenario.label)
                     .collect::<HashSet<_>>();
 
-                if new_templates.is_empty() {
+                if new_scenarios.is_empty() {
                     if let Some(worktree_tasks) =
                         parsed_scenarios.worktree.get_mut(&location.worktree_id)
                     {
@@ -937,10 +968,34 @@ impl Inventory {
                         .worktree
                         .entry(location.worktree_id)
                         .or_default()
-                        .insert(Arc::from(location.path), new_templates);
+                        .insert(Arc::from(location.path), new_scenarios);
                 }
             }
         }
+
+        // Update compounds
+        let parsed_compounds = &mut self.compounds_from_settings;
+        match location {
+            TaskSettingsLocation::Global(path) => {
+                parsed_compounds.global.insert(path.to_owned(), new_compounds);
+            }
+            TaskSettingsLocation::Worktree(location) => {
+                if new_compounds.is_empty() {
+                    if let Some(worktree_tasks) =
+                        parsed_compounds.worktree.get_mut(&location.worktree_id)
+                    {
+                        worktree_tasks.remove(location.path);
+                    }
+                } else {
+                    parsed_compounds
+                        .worktree
+                        .entry(location.worktree_id)
+                        .or_default()
+                        .insert(Arc::from(location.path), new_compounds);
+                }
+            }
+        }
+
         self.last_scheduled_scenarios.retain_mut(|(scenario, _)| {
             if !previously_existing_scenarios.contains(&scenario.label) {
                 return true;
